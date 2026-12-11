@@ -1,0 +1,46 @@
+# --- Build output ---
+Debug/
+Release/
+build/
+*.o
+*.d
+*.su
+*.cyclo
+*.elf
+*.bin
+*.hex
+*.map
+*.list
+*.srec
+*.lst
+*.a
+
+# --- STM32CubeIDE workspace/project metadata ---
+.metadata/
+.settings/
+.cproject.bak
+*.launch
+RemoteSystemsTempFiles/
+.sc_ignore
+
+# --- Debug/Flash artifacts ---
+*.swo
+*.rtt
+.gdbinit
+*.jlink
+openocd.log
+
+# --- Editors / IDEs ---
+.vscode/
+.idea/
+*.swp
+*~
+
+# --- OS junk ---
+.DS_Store
+Thumbs.db
+
+# --- Logs, temp ---
+*.log
+*.tmp
+*.bak
