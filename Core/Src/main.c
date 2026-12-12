@@ -22,6 +22,11 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 
+#include "sensor_manager.h"
+#include "flash_log.h"
+#include "nrf24.h"
+#include "forest_protocol.h"
+
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -31,6 +36,15 @@
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
+
+#define SENSOR_SAMPLE_INTERVAL_MS 2200U
+#define RADIO_BATCH_INTERVAL_MS 5000U
+#define RADIO_BATCH_MAX_RECORDS 32U
+#define NRF24_RF_CHANNEL 76U
+#define MARK_RECORD_SENT_ON_TX_DS 1U
+#define SENSOR_FAULT_BMP280       (1UL << 0)
+#define SENSOR_FAULT_DHT22        (1UL << 1)
+#define SENSOR_FAULT_MQ135        (1UL << 2)
 
 /* USER CODE END PD */
 
@@ -84,6 +98,35 @@ volatile uint32_t main_loop_heartbeat;
 volatile uint32_t diagnostic_runs;
 volatile uint32_t diagnostic_fault_mask;
 
+SensorManager_t sensor_manager;
+SensorSnapshot_t forestnode_snapshot;
+volatile HAL_StatusTypeDef sensor_manager_init_status = HAL_ERROR;
+volatile HAL_StatusTypeDef sensor_manager_sample_status = HAL_ERROR;
+volatile uint8_t sensor_manager_init_complete;
+volatile uint32_t sensor_sample_count;
+volatile uint32_t sensor_sample_fault_mask;
+
+static uint32_t last_sensor_sample_tick;
+static uint32_t last_radio_batch_tick;
+static uint32_t sensor_now;
+
+FlashLog_t forest_log;
+NRF24_t forest_radio;
+volatile HAL_StatusTypeDef flash_log_init_status = HAL_ERROR;
+volatile HAL_StatusTypeDef radio_init_status = HAL_ERROR;
+volatile HAL_StatusTypeDef flash_append_status = HAL_ERROR;
+volatile HAL_StatusTypeDef radio_batch_status = HAL_ERROR;
+volatile HAL_StatusTypeDef flash_mark_sent_status = HAL_ERROR;
+volatile uint8_t flash_log_ready;
+volatile uint8_t radio_ready;
+volatile uint32_t records_logged;
+volatile uint32_t records_transmitted_to_air;
+volatile uint32_t radio_fragments_transmitted;
+volatile uint32_t radio_batch_failures;
+volatile uint32_t flash_queue_full_events;
+volatile uint32_t last_transmitted_sequence;
+static const uint8_t forest_radio_address[5] = {'F','N','O','D','1'};
+
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -101,6 +144,7 @@ static void Probe_Flash(void);
 static void Probe_NRF24(void);
 static void Read_MQ135(void);
 static void Run_Diagnostics(void);
+static HAL_StatusTypeDef TransmitPendingBatch(void);
 static HAL_StatusTypeDef NRF_ReadRegister(uint8_t reg, uint8_t *value);
 static HAL_StatusTypeDef NRF_WriteRegister(uint8_t reg, uint8_t value);
 
@@ -161,7 +205,41 @@ int main(void)
   if (timer_start_status != HAL_OK)
       Error_Handler();
 
-  HAL_Delay(15);
+  HAL_Delay(15U);
+
+  /* Keep the existing bus-level diagnostics, but run them only once. */
+  Run_Diagnostics();
+
+  sensor_manager_init_status = SensorManager_Init(
+      &sensor_manager,
+      &hi2c1,
+      &hadc1,
+      &htim4,
+      GPIOB,
+      GPIO_PIN_10,
+      (bmp_detected_address != 0U) ? bmp_detected_address : 0x76U,
+      3.3f,
+      0.6f
+  );
+
+  sensor_manager_init_complete = 1U;
+
+  /* External flash: W25Q64, CS=PB2. Init refuses to format non-erased data
+     if metadata is absent, preventing accidental destruction of old records. */
+  flash_log_init_status = FlashLog_Init(&forest_log, &hspi1, GPIOB, GPIO_PIN_2);
+  flash_log_ready = (flash_log_init_status == HAL_OK) ? 1U : 0U;
+
+  /* nRF24L01 transmitter-only configuration. Receiver must use the same
+     5-byte address, channel 76 and 1Mbps data rate. Auto-ACK is disabled. */
+  radio_init_status = NRF24_Init(&forest_radio, &hspi1,
+                                 GPIOB, GPIO_PIN_0,
+                                 GPIOB, GPIO_PIN_1,
+                                 NRF24_RF_CHANNEL,
+                                 forest_radio_address);
+  radio_ready = (radio_init_status == HAL_OK) ? 1U : 0U;
+
+  last_sensor_sample_tick = HAL_GetTick();
+  last_radio_batch_tick = HAL_GetTick();
   startup_complete = 1U;
 
   /* USER CODE END 2 */
@@ -174,8 +252,74 @@ int main(void)
 
     /* USER CODE BEGIN 3 */
     main_loop_heartbeat++;
-    Run_Diagnostics();
-    HAL_Delay(1000U);
+    sensor_now = HAL_GetTick();
+
+    if ((uint32_t)(sensor_now - last_sensor_sample_tick) >=
+        SENSOR_SAMPLE_INTERVAL_MS)
+    {
+      last_sensor_sample_tick = sensor_now;
+      sensor_manager_sample_status = SensorManager_Read(
+          &sensor_manager,
+          &forestnode_snapshot
+      );
+
+      sensor_sample_count = forestnode_snapshot.sequence;
+      sensor_sample_fault_mask = 0U;
+
+      if (forestnode_snapshot.bmp_valid == 0U)
+      {
+        sensor_sample_fault_mask |= SENSOR_FAULT_BMP280;
+      }
+      if (forestnode_snapshot.dht_valid == 0U)
+      {
+        sensor_sample_fault_mask |= SENSOR_FAULT_DHT22;
+      }
+      if (forestnode_snapshot.mq135_valid == 0U)
+      {
+        sensor_sample_fault_mask |= SENSOR_FAULT_MQ135;
+      }
+
+      /* Preserve partial readings when at least one sensor is valid. */
+      if (flash_log_ready != 0U &&
+          (forestnode_snapshot.bmp_valid || forestnode_snapshot.dht_valid ||
+           forestnode_snapshot.mq135_valid))
+      {
+        flash_append_status = FlashLog_AppendSnapshot(
+            &forest_log, &forestnode_snapshot, NULL);
+        if (flash_append_status == HAL_OK)
+        {
+          records_logged++;
+        }
+        else if (flash_append_status == HAL_BUSY)
+        {
+          flash_queue_full_events++;
+        }
+      }
+      else
+      {
+        flash_append_status = HAL_ERROR;
+      }
+    }
+
+    sensor_now = HAL_GetTick();
+    if ((uint32_t)(sensor_now - last_radio_batch_tick) >= RADIO_BATCH_INTERVAL_MS)
+    {
+      last_radio_batch_tick = sensor_now;
+      if (flash_log_ready != 0U && radio_ready != 0U && FlashLog_HasPending(&forest_log))
+      {
+        radio_batch_status = TransmitPendingBatch();
+        if (radio_batch_status != HAL_OK)
+        {
+          radio_batch_failures++;
+        }
+      }
+      else
+      {
+        radio_batch_status = HAL_OK;
+      }
+    }
+
+    HAL_Delay(10U);
     /* USER CODE END 3 */
   }
   /* USER CODE END 3 */
@@ -812,6 +956,54 @@ static void Run_Diagnostics(void)
     }
 
     diagnostic_runs++;
+}
+
+static HAL_StatusTypeDef TransmitPendingBatch(void)
+{
+  uint8_t record[FLASH_LOG_RECORD_SIZE];
+  uint8_t frame[FOREST_RADIO_PAYLOAD_SIZE];
+  uint32_t sequence;
+  uint32_t sent_this_cycle = 0U;
+  HAL_StatusTypeDef status;
+
+  while (sent_this_cycle < RADIO_BATCH_MAX_RECORDS && FlashLog_HasPending(&forest_log))
+  {
+    status = FlashLog_PeekNext(&forest_log, record, &sequence);
+    if (status != HAL_OK)
+    {
+      return status;
+    }
+
+    for (uint8_t fragment = 0U; fragment < FOREST_RECORD_FRAGMENT_COUNT; fragment++)
+    {
+      ForestProtocol_BuildFragment(record, fragment, frame);
+      status = NRF24_Transmit(&forest_radio, frame, FOREST_RADIO_PAYLOAD_SIZE, 10U);
+      if (status != HAL_OK)
+      {
+        /* Keep the record pending. A later batch may retransmit fragment 0;
+           the receiver must deduplicate by sequence + fragment index. */
+        return status;
+      }
+      radio_fragments_transmitted++;
+    }
+
+#if MARK_RECORD_SENT_ON_TX_DS
+    /* TX_DS without auto-ACK means the radio completed the on-air transmission.
+       It does NOT prove a receiver received or stored the record. */
+    flash_mark_sent_status = FlashLog_MarkNextSent(&forest_log);
+    if (flash_mark_sent_status != HAL_OK)
+    {
+      return flash_mark_sent_status;
+    }
+    records_transmitted_to_air++;
+    last_transmitted_sequence = sequence;
+    sent_this_cycle++;
+#else
+    return HAL_ERROR;
+#endif
+  }
+
+  return HAL_OK;
 }
 
 /* USER CODE END 4 */
