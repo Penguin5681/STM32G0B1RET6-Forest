@@ -42,6 +42,8 @@
 #define RADIO_BATCH_MAX_RECORDS 32U
 #define NRF24_RF_CHANNEL 76U
 #define MARK_RECORD_SENT_ON_TX_DS 1U
+/* One-time destructive W25Q64 format. Set back to 0U after success. */
+#define FORESTNODE_FORMAT_FLASH_ONCE 1U
 #define SENSOR_FAULT_BMP280       (1UL << 0)
 #define SENSOR_FAULT_DHT22        (1UL << 1)
 #define SENSOR_FAULT_MQ135        (1UL << 2)
@@ -125,6 +127,11 @@ volatile uint32_t radio_fragments_transmitted;
 volatile uint32_t radio_batch_failures;
 volatile uint32_t flash_queue_full_events;
 volatile uint32_t last_transmitted_sequence;
+/* External W25Q64 one-time format diagnostics. */
+volatile HAL_StatusTypeDef flash_format_status = HAL_ERROR;
+volatile uint32_t flash_format_sector;
+volatile uint8_t flash_format_erase_complete;
+volatile uint8_t flash_format_log_reinit_ok;
 static const uint8_t forest_radio_address[5] = {'F','N','O','D','1'};
 
 /* USER CODE END PV */
@@ -228,6 +235,47 @@ int main(void)
      if metadata is absent, preventing accidental destruction of old records. */
   flash_log_init_status = FlashLog_Init(&forest_log, &hspi1, GPIOB, GPIO_PIN_2);
   flash_log_ready = (flash_log_init_status == HAL_OK) ? 1U : 0U;
+
+#if FORESTNODE_FORMAT_FLASH_ONCE
+  /*
+   * Explicitly erase all 2048 sectors (8 MiB) only when the diagnostic
+   * failure is specifically: no valid metadata + non-erased sector 0.
+   * This is destructive. After one successful format, set the macro above
+   * to 0U and rebuild/reflash the normal firmware.
+   */
+  if ((flash_log_init_status != HAL_OK) &&
+      (forest_log.flash.initialized != 0U) &&
+      (forest_log.init_failure_reason == FLASH_LOG_INIT_FAIL_SECTOR0_NOT_ERASED))
+  {
+      flash_format_status = HAL_OK;
+      flash_format_erase_complete = 0U;
+      flash_format_log_reinit_ok = 0U;
+
+      for (flash_format_sector = 0U;
+           flash_format_sector < W25Q64_SECTOR_COUNT;
+           flash_format_sector++)
+      {
+          flash_format_status = W25Q64_EraseSector(
+              &forest_log.flash,
+              flash_format_sector * W25Q64_SECTOR_SIZE
+          );
+          if (flash_format_status != HAL_OK)
+          {
+              break;
+          }
+      }
+
+      if (flash_format_status == HAL_OK)
+      {
+          flash_format_erase_complete = 1U;
+          flash_log_init_status = FlashLog_Init(
+              &forest_log, &hspi1, GPIOB, GPIO_PIN_2
+          );
+          flash_log_ready = (flash_log_init_status == HAL_OK) ? 1U : 0U;
+          flash_format_log_reinit_ok = flash_log_ready;
+      }
+  }
+#endif
 
   /* nRF24L01 transmitter-only configuration. Receiver must use the same
      5-byte address, channel 76 and 1Mbps data rate. Auto-ACK is disabled. */

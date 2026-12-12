@@ -32,13 +32,94 @@ static HAL_StatusTypeDef recover_forward_write(FlashLog_t*l){uint8_t r[FLASH_LOG
 static HAL_StatusTypeDef recover_read_forward(FlashLog_t*l){uint8_t r[FLASH_LOG_RECORD_SIZE];uint32_t guard=0U;while(!cursor_equal(l)&&guard<(FLASH_LOG_DATA_SECTORS*FLASH_LOG_RECORDS_PER_SECTOR)){HAL_StatusTypeDef st=W25Q64_Read(&l->flash,data_addr(l->read_sector,l->read_slot),r,sizeof(r));if(st!=HAL_OK)return st;if(valid_record(r)&&r[REC_STATE_OFFSET]==REC_PENDING)break;if(valid_record(r)&&r[REC_STATE_OFFSET]==REC_SENT)l->records_marked_sent++;advance_cursor(&l->read_sector,&l->read_slot);guard++;}return HAL_OK;}
 static HAL_StatusTypeDef read_meta(FlashLog_t*l,uint8_t *found){uint8_t e[META_ENTRY_SIZE];uint32_t bestgen=0U;uint16_t bestsec=0U,bestslot=0U;uint8_t have=0U;for(uint8_t si=0U;si<2U;si++){uint16_t sec=(si==0U)?META_SECTOR_A:META_SECTOR_B;for(uint16_t sl=0U;sl<META_ENTRIES_PER_SECTOR;sl++){HAL_StatusTypeDef st=W25Q64_Read(&l->flash,sector_addr(sec)+(uint32_t)sl*META_ENTRY_SIZE,e,META_ENTRY_SIZE);if(st!=HAL_OK)return st;if(e[0]=='F'&&e[1]=='N'&&e[2]=='M'&&e[3]=='1'&&e[4]==1U&&e[39]==0x7FU&&get16(&e[32])==crc16(e,32U)){uint32_t g=get32(&e[16]);if(!have||(int32_t)(g-bestgen)>0){have=1U;bestgen=g;bestsec=sec;bestslot=sl;l->write_sector=get16(&e[6]);l->write_slot=e[8];l->read_sector=get16(&e[9]);l->read_slot=e[11];l->next_sequence=get32(&e[12]);l->write_generation=get32(&e[20]);l->records_written=get32(&e[24]);l->records_marked_sent=get32(&e[28]);l->metadata_generation=g;}}}}
     if(!have){*found=0U;return HAL_OK;}*found=1U;l->metadata_sector=bestsec;l->metadata_slot=(uint16_t)(bestslot+1U);return HAL_OK;}
-HAL_StatusTypeDef FlashLog_Init(FlashLog_t*l,SPI_HandleTypeDef*spi,GPIO_TypeDef*port,uint16_t pin){uint8_t meta=0U,blank=0U,h[16];HAL_StatusTypeDef s;if(!l)return HAL_ERROR;memset(l,0,sizeof(*l));s=W25Q64_Init(&l->flash,spi,port,pin);if(s!=HAL_OK)return s;s=read_meta(l,&meta);if(s!=HAL_OK)return s;if(!meta){s=W25Q64_IsErased(&l->flash,sector_addr(0U),W25Q64_SECTOR_SIZE,&blank);if(s!=HAL_OK)return s;if(!blank)return HAL_ERROR;l->write_sector=0U;l->read_sector=0U;l->write_slot=0U;l->read_slot=0U;l->next_sequence=1U;l->write_generation=1U;l->metadata_sector=META_SECTOR_A;l->metadata_slot=0U;s=write_sector_header(l,0U,l->write_generation);if(s!=HAL_OK)return s;l->metadata_generation=0U;s=write_meta(l);if(s!=HAL_OK)return s;}else{
-        if(l->write_sector>=FLASH_LOG_DATA_SECTORS||l->read_sector>=FLASH_LOG_DATA_SECTORS||l->write_slot>FLASH_LOG_RECORDS_PER_SECTOR||l->read_slot>=FLASH_LOG_RECORDS_PER_SECTOR||l->write_generation==0U)return HAL_ERROR;
-        s=recover_forward_write(l);if(s!=HAL_OK)return s;s=recover_read_forward(l);if(s!=HAL_OK)return s;
-        if(l->write_slot>0U){s=W25Q64_Read(&l->flash,sector_addr(l->write_sector),h,sizeof(h));if(s!=HAL_OK)return s;if(!(memcmp(h,"FND1",4)==0&&get16(&h[8])==crc16(h,8U)&&h[10]==0x7FU&&get32(&h[4])==l->write_generation))return HAL_ERROR;}
-        s=write_meta(l);if(s!=HAL_OK)return s;
+HAL_StatusTypeDef FlashLog_Init(FlashLog_t*l,SPI_HandleTypeDef*spi,GPIO_TypeDef*port,uint16_t pin)
+{
+    uint8_t meta=0U,blank=0U,h[16];
+    HAL_StatusTypeDef s;
+    if(!l)return HAL_ERROR;
+
+    memset(l,0,sizeof(*l));
+    l->init_stage=FLASH_LOG_INIT_STAGE_RESET;
+    l->init_failure_reason=FLASH_LOG_INIT_FAIL_NONE;
+    l->init_last_status=HAL_ERROR;
+
+    s=W25Q64_Init(&l->flash,spi,port,pin);
+    l->init_last_status=s;
+    if(s!=HAL_OK){l->init_failure_reason=FLASH_LOG_INIT_FAIL_FLASH_DRIVER;return s;}
+    l->init_stage=FLASH_LOG_INIT_STAGE_FLASH_READY;
+
+    s=read_meta(l,&meta);
+    l->init_last_status=s;
+    if(s!=HAL_OK){l->init_failure_reason=FLASH_LOG_INIT_FAIL_METADATA_SCAN;return s;}
+    l->init_metadata_found=meta;
+    l->init_stage=FLASH_LOG_INIT_STAGE_METADATA_SCANNED;
+
+    if(!meta)
+    {
+        s=W25Q64_IsErased(&l->flash,sector_addr(0U),W25Q64_SECTOR_SIZE,&blank);
+        l->init_last_status=s;
+        if(s!=HAL_OK){l->init_failure_reason=FLASH_LOG_INIT_FAIL_SECTOR0_SCAN;return s;}
+        l->init_sector0_erased=blank;
+        l->init_stage=FLASH_LOG_INIT_STAGE_SECTOR0_SCANNED;
+        if(!blank){l->init_failure_reason=FLASH_LOG_INIT_FAIL_SECTOR0_NOT_ERASED;return HAL_ERROR;}
+
+        l->write_sector=0U;
+        l->read_sector=0U;
+        l->write_slot=0U;
+        l->read_slot=0U;
+        l->next_sequence=1U;
+        l->write_generation=1U;
+        l->metadata_sector=META_SECTOR_A;
+        l->metadata_slot=0U;
+
+        s=write_sector_header(l,0U,l->write_generation);
+        l->init_last_status=s;
+        if(s!=HAL_OK){l->init_failure_reason=FLASH_LOG_INIT_FAIL_SECTOR_HEADER_WRITE;return s;}
+        l->init_stage=FLASH_LOG_INIT_STAGE_SECTOR_HEADER_WRITTEN;
+
+        l->metadata_generation=0U;
+        s=write_meta(l);
+        l->init_last_status=s;
+        if(s!=HAL_OK){l->init_failure_reason=FLASH_LOG_INIT_FAIL_INITIAL_METADATA_WRITE;return s;}
+        l->init_stage=FLASH_LOG_INIT_STAGE_METADATA_WRITTEN;
     }
-    l->initialized=1U;return HAL_OK;}
+    else
+    {
+        if(l->write_sector>=FLASH_LOG_DATA_SECTORS||l->read_sector>=FLASH_LOG_DATA_SECTORS||l->write_slot>FLASH_LOG_RECORDS_PER_SECTOR||l->read_slot>=FLASH_LOG_RECORDS_PER_SECTOR||l->write_generation==0U)
+        {
+            l->init_last_status=HAL_ERROR;
+            l->init_failure_reason=FLASH_LOG_INIT_FAIL_METADATA_STATE;
+            return HAL_ERROR;
+        }
+        s=recover_forward_write(l);
+        l->init_last_status=s;
+        if(s!=HAL_OK){l->init_failure_reason=FLASH_LOG_INIT_FAIL_RECOVER_WRITE;return s;}
+        s=recover_read_forward(l);
+        l->init_last_status=s;
+        if(s!=HAL_OK){l->init_failure_reason=FLASH_LOG_INIT_FAIL_RECOVER_READ;return s;}
+        if(l->write_slot>0U)
+        {
+            s=W25Q64_Read(&l->flash,sector_addr(l->write_sector),h,sizeof(h));
+            l->init_last_status=s;
+            if(s!=HAL_OK){l->init_failure_reason=FLASH_LOG_INIT_FAIL_CURRENT_HEADER_READ;return s;}
+            if(!(memcmp(h,"FND1",4)==0&&get16(&h[8])==crc16(h,8U)&&h[10]==0x7FU&&get32(&h[4])==l->write_generation))
+            {
+                l->init_last_status=HAL_ERROR;
+                l->init_failure_reason=FLASH_LOG_INIT_FAIL_CURRENT_HEADER_INVALID;
+                return HAL_ERROR;
+            }
+        }
+        s=write_meta(l);
+        l->init_last_status=s;
+        if(s!=HAL_OK){l->init_failure_reason=FLASH_LOG_INIT_FAIL_RECOVERY_CHECKPOINT;return s;}
+        l->init_stage=FLASH_LOG_INIT_STAGE_RECOVERY_COMPLETE;
+    }
+
+    l->initialized=1U;
+    l->init_stage=FLASH_LOG_INIT_STAGE_READY;
+    l->init_last_status=HAL_OK;
+    return HAL_OK;
+}
 static int16_t to_centi(float v){if(v>327.67f)v=327.67f;if(v< -327.68f)v=-327.68f;return (int16_t)(v*100.0f);}
 static uint16_t to_u16_scaled(float v,float scale){if(v<0.0f)v=0.0f;if(v>65535.0f/scale)v=65535.0f/scale;return (uint16_t)(v*scale);}
 static HAL_StatusTypeDef prepare_current_sector(FlashLog_t*l){uint8_t h[16];uint16_t previous=(uint16_t)((l->write_sector+FLASH_LOG_DATA_SECTORS-1U)%FLASH_LOG_DATA_SECTORS);HAL_StatusTypeDef s=W25Q64_Read(&l->flash,sector_addr(previous),h,16U);if(s!=HAL_OK)return s;if(memcmp(h,"FND1",4)!=0||get16(&h[8])!=crc16(h,8U)||h[10]!=0x7FU)return HAL_ERROR;uint32_t expected=get32(&h[4])+1U;if(expected!=l->write_generation)return HAL_ERROR;if(l->write_sector==l->read_sector&&!cursor_equal(l)){l->queue_full=1U;return HAL_BUSY;}s=W25Q64_EraseSector(&l->flash,sector_addr(l->write_sector));if(s!=HAL_OK)return s;s=write_sector_header(l,l->write_sector,l->write_generation);if(s!=HAL_OK)return s;l->queue_full=0U;return FlashLog_Checkpoint(l);}
